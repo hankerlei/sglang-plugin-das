@@ -840,8 +840,15 @@ class MoriDasTest(unittest.TestCase):
                             mori_fusemoe.prepare_weights(layer)
                         self.assertFalse(hasattr(layer, "_mori_fusemoe_expert_map"))
 
-    def test_fusemoe_preserves_dispatch_rows_and_model_topk(self):
+    @staticmethod
+    def _w8a8_config():
+        from inspect import signature
         from aiter.moe import AiterMoeConfig, MoeQuantType
+
+        kwargs = {"dtype": torch.bfloat16} if "dtype" in signature(AiterMoeConfig).parameters else {}
+        return AiterMoeConfig(MoeQuantType.W8A8, "moe_c", {"MODE": 10204101}, True, **kwargs)
+
+    def test_fusemoe_preserves_dispatch_rows_and_model_topk(self):
         from hcu_sglang.layers.moe import mori_fusemoe
 
         dispatcher = object.__new__(mori_das.MoriDasHighThroughputFuseMoEDispatcher)
@@ -859,7 +866,7 @@ class MoriDasTest(unittest.TestCase):
         ids = torch.tensor([[2, 3], [0, 1], [3, -1]], dtype=torch.int32)
         weights = torch.rand(3, 2)
         down = torch.zeros(3, 16, dtype=torch.bfloat16)
-        cfg = AiterMoeConfig(MoeQuantType.W8A8, "moe_c", {"MODE": 10204101}, True, dtype=torch.bfloat16)
+        cfg = self._w8a8_config()
         with (
             patch("aiter.moe.get_aiter_moe_config", return_value=(True, cfg)) as select,
             patch("aiter.moe.aiter_moe_shfl_weight", side_effect=lambda a, b, c: (a, b)),
@@ -869,6 +876,7 @@ class MoriDasTest(unittest.TestCase):
             output = mori_fusemoe.run_moe_core(layer, mori_das.MoriFuseMoEDispatchOutput(x, scale, ids, weights))
         self.assertEqual(select.call_args.kwargs["M"], 3)
         self.assertEqual(select.call_args.kwargs["top_k"], 2)
+        self.assertEqual(select.call_args.kwargs["dtype"], torch.bfloat16)
         args = compute.call_args.kwargs
         self.assertIs(args["hidden_states"], x)
         self.assertIs(args["topk_ids"], ids)
@@ -878,7 +886,6 @@ class MoriDasTest(unittest.TestCase):
         self.assertIs(output.hidden_states, down)
 
     def test_fusemoe_weight_preparation_for_supported_dispatchers(self):
-        from aiter.moe import AiterMoeConfig, MoeQuantType
         from hcu_sglang.layers.quantization.compressed_moe_marlin import CompressedTensorsW8A8Int8MarlinMoEMethod
         from sglang.srt.layers.moe.utils import DeepEPMode
 
@@ -892,7 +899,7 @@ class MoriDasTest(unittest.TestCase):
             layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 16, 8, dtype=torch.int8), requires_grad=False)
             layer.w13_weight_scale = torch.nn.Parameter(torch.ones(2, 16, 1), requires_grad=False)
             layer.w2_weight_scale = torch.nn.Parameter(torch.ones(2, 16, 1), requires_grad=False)
-            config = AiterMoeConfig(MoeQuantType.W8A8, "moe_c", {"MODE": 10204101}, True, dtype=torch.bfloat16)
+            config = self._w8a8_config()
             import weakref
             initial = weakref.ref(layer.w13_weight)
             with (

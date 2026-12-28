@@ -50,7 +50,7 @@ def _build_deepseek_v41_device_pool_group(
     if getattr(kvcache, "_unified_kv", False) or any(
         ratio not in (1, 2) for ratio in sources_by_ratio
     ):
-        raise ValueError("V4.1 direct linker requires paged C1/C2 and SWA pools.")
+        raise ValueError("V4.1 direct linker requires paged C1/C2 pools.")
     if page_size <= 0 or page_size != kvcache.page_size:
         raise ValueError("V4.1 tree page size must match the FULL pool page size.")
     if sources_by_ratio.get(2) and page_size % 2:
@@ -58,50 +58,51 @@ def _build_deepseek_v41_device_pool_group(
 
     num_layers = kvcache._stage_end - kvcache._stage_start
     owned_layers = getattr(kvcache, "_swa_global_to_local", None)
-    swa_mapping = (
-        {layer - kvcache.start_layer: local for layer, local in owned_layers.items()}
-        if owned_layers is not None
-        else {layer: layer for layer in range(num_layers)}
-    )
-    for pool in (kvcache, *mtp_draft_device_pools):
-        if pool.swa_kv_pool is None:
-            raise ValueError("V4.1 direct linker requires page-addressed SWA storage.")
-        _require_single_row_dsv4_swa_pages(
-            logical_page_size=pool.swa_page_size,
-            physical_page_size=pool.swa_kv_pool.page_size,
-            consumer="DeepSeek-V4.1 direct external linker",
-        )
-        if pool.swa_page_size != page_size:
-            raise ValueError("V4.1 SWA page size must match the tree page size.")
     if any(getattr(pool, "sources_by_ratio", {}) for pool in mtp_draft_device_pools):
         raise ValueError("V4.1 direct linker only supports SWA-only packed drafts.")
-    swa_buffers = kvcache.swa_kv_pool.kv_buffer
-    if set(swa_mapping.values()) != set(range(len(swa_buffers))):
-        raise ValueError("V4.1 SWA ownership does not match its physical buffers.")
-    draft_buffers = [
-        buffer
-        for pool in mtp_draft_device_pools
-        for buffer in pool.swa_kv_pool.kv_buffer
-    ]
-    swa_mapping = _with_packed_draft_mapping(
-        swa_mapping,
-        target_device_layer_num=len(swa_buffers),
-        draft_layer_num=len(draft_buffers),
-        transfer_layer_num=num_layers,
-    )
     entries = []
-    if swa_mapping:
-        entries.append(
-            DevicePoolEntry(
-                name=PoolName.SWA,
-                indices_from_pool=PoolName.SWA,
-                device_pool=kvcache.swa_kv_pool,
-                components=[[*swa_buffers, *draft_buffers]],
-                layer_mapping=swa_mapping,
-                page_size=page_size,
-                rows_are_pages=True,
-            )
+    if getattr(kvcache, "request_window", None) is None:
+        swa_mapping = (
+            {layer - kvcache.start_layer: local for layer, local in owned_layers.items()}
+            if owned_layers is not None
+            else {layer: layer for layer in range(num_layers)}
         )
+        for pool in (kvcache, *mtp_draft_device_pools):
+            if pool.swa_kv_pool is None:
+                raise ValueError("V4.1 direct linker requires page-addressed SWA storage.")
+            _require_single_row_dsv4_swa_pages(
+                logical_page_size=pool.swa_page_size,
+                physical_page_size=pool.swa_kv_pool.page_size,
+                consumer="DeepSeek-V4.1 direct external linker",
+            )
+            if pool.swa_page_size != page_size:
+                raise ValueError("V4.1 SWA page size must match the tree page size.")
+        swa_buffers = kvcache.swa_kv_pool.kv_buffer
+        if set(swa_mapping.values()) != set(range(len(swa_buffers))):
+            raise ValueError("V4.1 SWA ownership does not match its physical buffers.")
+        draft_buffers = [
+            buffer
+            for pool in mtp_draft_device_pools
+            for buffer in pool.swa_kv_pool.kv_buffer
+        ]
+        swa_mapping = _with_packed_draft_mapping(
+            swa_mapping,
+            target_device_layer_num=len(swa_buffers),
+            draft_layer_num=len(draft_buffers),
+            transfer_layer_num=num_layers,
+        )
+        if swa_mapping:
+            entries.append(
+                DevicePoolEntry(
+                    name=PoolName.SWA,
+                    indices_from_pool=PoolName.SWA,
+                    device_pool=kvcache.swa_kv_pool,
+                    components=[[*swa_buffers, *draft_buffers]],
+                    layer_mapping=swa_mapping,
+                    page_size=page_size,
+                    rows_are_pages=True,
+                )
+            )
 
     def add(name, pool, buffers, mapping):
         if set(mapping.values()) != set(range(len(buffers))):
@@ -185,7 +186,14 @@ def _build_deepseek_v41_device_pool_group(
             add(name, index_pool, views, index_mapping)
     # C2's request-scoped pending pair is empty at even FULL-page boundaries.
     # It must not be addressed or restored using token-page indices.
-    return DevicePoolGroup(entries, num_layers, page_size, rank_replicated=True)
+    group = DevicePoolGroup(entries, num_layers, page_size, rank_replicated=True)
+    if owned_layers is not None:
+        from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
+
+        layout_tag = getattr(linker_pool_assembler, "_dsv41_storage_layout_tag", None)
+        if layout_tag is not None:
+            group.storage_layout_tag = layout_tag(entries, kvcache, page_size)
+    return group
 
 
 def around_build_deepseek_v4_device_pool_group(

@@ -97,21 +97,40 @@ class _SharedTable:
 class HcuEngramEmbedding(EngramEmbedding):
     _weight_cache_skip_attrs = ("host_table", "_host_table_ptrs", "_pending_host_table")
 
-    def __init__(self, num_embeddings: int, dim: int, layer_id: int):
+    def __init__(self, num_embeddings: int, dim: int, layer_id: int, column_bounds=None):
+        from sglang.srt.layers import engram
+
+        shard_range = getattr(engram, "shard_range", None)
+        if shard_range is not None and column_bounds is None:
+            column_bounds = (0, num_embeddings)
+        int4 = getattr(envs, "SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4", None)
+        self._int4 = False
+        if int4 is not None and int4.get() and hasattr(EngramEmbedding, "_init_int4"):
+            super().__init__(num_embeddings, dim, layer_id, column_bounds=column_bounds)
+            return
         layout = envs.SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
         requested = (envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
                      or envs.SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE.get())
         use_host = requested and (layout != "shared" or os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0")
         self._pending_host_table = None
         if not use_host and not envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
-            super().__init__(num_embeddings, dim, layer_id)
+            if shard_range is None:
+                super().__init__(num_embeddings, dim, layer_id)
+            else:
+                super().__init__(num_embeddings, dim, layer_id, column_bounds=column_bounds)
             return
         nn.Module.__init__(self)
         self.dim = dim
         parallel = get_parallel()
         self.tp_size = parallel.tp_size
-        self.row_start = num_embeddings * parallel.tp_rank // self.tp_size
-        self.rows = num_embeddings * (parallel.tp_rank + 1) // self.tp_size - self.row_start
+        if shard_range is None:
+            self.row_start = num_embeddings * parallel.tp_rank // self.tp_size
+            row_end = num_embeddings * (parallel.tp_rank + 1) // self.tp_size
+        else:
+            self.row_start, row_end = shard_range(
+                num_embeddings, tuple(column_bounds), parallel.tp_rank, self.tp_size
+            )
+        self.rows = row_end - self.row_start
         self.host_table = None
         n = num_embeddings if use_host and layout == "shared" else self.rows
         w_bytes, s_bytes = n * dim, n * (dim // FP8_BLOCK_SIZE)

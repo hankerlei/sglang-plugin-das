@@ -3,7 +3,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+
 from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
+from sglang.srt.managers.mm_utils import embed_mm_inputs
+from sglang.srt.managers.schedule_batch import MultimodalInputs
+from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
 from sglang.srt.models.deepseek_v4 import (
     Aligner,
     Backend,
@@ -24,7 +29,6 @@ from sglang.srt.models.deepseek_v4 import (
     LogitsProcessor,
     MM_PAD_SHIFT_VALUE,
     ModelConfigForExpertLocation,
-    MultimodalInputs,
     Optional,
     PPMissingLayer,
     PPProxyTensors,
@@ -62,11 +66,9 @@ from sglang.srt.models.deepseek_v4 import (
     bcg_deepseek_v4_exit_late_layer_tail,
     check_cuda_graph_backend,
     compile_in_capture_mode,
-    concurrent,
     deepseek_v2,
     default_weight_loader,
     dp_gather_replicate,
-    embed_mm_inputs,
     enter_late_layer_dp,
     envs,
     exit_late_layer_dp,
@@ -83,7 +85,6 @@ from sglang.srt.models.deepseek_v4 import (
     get_parallel,
     get_platform,
     hc_head_torch,
-    image_token_types,
     is_allocation_symmetric,
     is_cp_active,
     is_dp_attention_enabled,
@@ -1964,8 +1965,13 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         )
 
         # Expose start_layer/end_layer for model_runner PP support
-        self.start_layer = self.model.start_layer
-        self.end_layer = self.model.end_layer
+        for name in ("start_layer", "end_layer"):
+            field = getattr(type(self), name, None)
+            if not isinstance(field, property) or field.fset is not None:
+                setattr(self, name, getattr(self.model, name))
+        self.encoder_only = bool(getattr(config, "encoder_only", False))
+        self.language_only = bool(getattr(config, "language_only", False))
+        self.supports_mm_embed = self.language_only or self.vision is not None
 
         # update_weights_from_disk/_tensor/_distributed re-enter load_weights
         # mid-serving (RL refit sends many partial batches); the prewarm and

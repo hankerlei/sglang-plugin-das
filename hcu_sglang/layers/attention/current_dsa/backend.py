@@ -55,7 +55,6 @@ from sglang.srt.layers.attention.dsa_backend import (
     dequantize_k_cache_paged,
     dsa_use_prefill_cp,
     envs,
-    flash_attn_varlen_func,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged,
     get_buffer,
@@ -95,6 +94,10 @@ from hcu_sglang.layers.attention.current_dsa.paged_mqa_logits_backend import use
 from hcu_sglang.layers.attention.current_dsa.mqa_schedule import resolve_paged_mqa_logits_metadata_fn
 from hcu_sglang.utils.detection import is_hcu
 _is_hcu = is_hcu()
+if _is_hcu and not hasattr(native, "flash_attn_varlen_func"):
+    from hcu_sglang.layers.attention.flashattention_interface import flash_attn_varlen_func
+else:
+    flash_attn_varlen_func = native.flash_attn_varlen_func
 if _is_hcu:
     from hcu_sglang.layers.attention.current_dsa.dequant_k_cache import dequantize_k_cache_paged
 from hcu_sglang.layers.attention.current_dsa.flashmla_backend import DSAFlashMLAMetadata, can_fuse_flashmla_metadata, get_flashmla_op, refresh_flashmla_metadata, wrap_flashmla_metadata_result

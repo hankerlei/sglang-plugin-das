@@ -75,11 +75,14 @@ class TraceTuningTests(unittest.TestCase):
             'event_loop_normal_disagg_prefill',
             envs=SimpleNamespace(SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=SimpleNamespace(get=lambda: 0)),
         )
+        poll_final = prefill_loop('maybe_supplemental_poll_final_chunks')
         for mode in ('community', 'das_enabled', 'das_disabled'):
             with self.subTest(mode=mode):
                 events = []
                 scheduler = SimpleNamespace(
                     gracefully_exit=False,
+                    _mooncake_final_poll_timeout_ms=0,
+                    _disagg_final_chunk_rooms={7},
                     _engine_paused=False,
                     running_batch=None,
                     last_batch=None,
@@ -100,11 +103,13 @@ class TraceTuningTests(unittest.TestCase):
                     scheduler.gracefully_exit = True
 
                 scheduler.process_disagg_prefill_inflight_queue = finish_iteration
+                scheduler.maybe_supplemental_poll_final_chunks = poll_final.__get__(scheduler)
                 if mode != 'community':
                     scheduler._forward_ingress_enabled = mode == 'das_enabled'
                     scheduler._process_deferred_reqs = lambda: events.append('replay')
 
                 loop(scheduler)
+                self.assertEqual(scheduler._disagg_final_chunk_rooms, set())
                 expected = ['ingest', 'admit', 'idle', 'process_inflight']
                 if mode == 'das_enabled':
                     expected.insert(0, 'replay')

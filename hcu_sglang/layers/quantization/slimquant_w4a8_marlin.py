@@ -1078,6 +1078,9 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
     # which still resolves mixed W8A8 Linear layers.
     hcu_w4a8_hipc = True
 
+    def get_deepep_mode(self):
+        return get_deepep_mode()
+
     def __init__(self, quant_config, *, use_mega_moe=False):
         if use_mega_moe:
             from sglang.srt.runtime_context import get_disagg

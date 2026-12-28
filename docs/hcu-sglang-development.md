@@ -7055,3 +7055,35 @@ Windows 全量单测在源码审计和文档测试中出现失败，限时重跑
 - 当早分配 `prepare_dfs_unified_buffer` 返回非 `0` 时，`before_init_model_worker` 仅告警并交由 `MooncakeStore.setup()` 执行晚分配；若 provider 触发 fail-closed（`FileStorage` 抛异常 -> `setup()` 返回 `DFS_SERVICE_UNAVAILABLE=-1601`），`mooncake_compat.setup_store` 不重试、`mooncake_reads.around_init` 通过 `abandoned=True` + `proceed.set()` 原样向外传播异常，即使 `original()` 在 `load_thread` 启动后才失败也绝不执行 H2D 预热。
 
 本机（macOS Python 3.14，无 PyTorch/HIP/SGLang）验证通过：`python3 ci/l0_gate.py` 通过（948 个 Python 文件，0 错误）；15 组定向单测（`test_mooncake_dfs_prewarm`、`test_mooncake_dfs_health`、`test_mooncake_l4_load_back`、`test_mooncake_l4_metrics`、`test_mooncake_l4_reads`、`test_mooncake_package_compatibility`、`test_mooncake_pp_boundary`、`test_mooncake_queued_prefetch_batch`、`test_cpu_cache_sources`、`test_dsa_layer_split_linker`、`test_mla_mamba_direct_linker`、`test_pp_linker_failure_consensus`、`test_hook_guard`、`test_plugin_layout`、`test_generated_source_comments`）共 157 项（含 `tests/test_mooncake_dfs_prewarm.py` 31 项，覆盖 `DFS_SERVICE_UNAVAILABLE=-1601` fail-closed 传播、`MC_STORE_DFS_PIN_MODE` 透传、构造后段异常零预热、单点能力探测异常降级消费、迟入 Hook `abandoned` 及常规阻塞快速失败），150 项通过、7 项因缺少可选依赖跳过。真实 HCU 设备上的 `io_uring` `VmPin` 计数、`auto` 回退、`required` fail-closed、THP 覆盖率、O_DIRECT 读取与多 rank 启动尚待部署容器实测。
+
+## 2026-12-28 DeepSeek V4.1 Flash 1214 Channel INT4 与分层缓存
+
+### 实现范围
+
+从 `sglang_L4_hicache_optimize_l4` 的 `c456f35b8473ac6e1512fd6f14bf56d765c95e9b` 建立 `sglang_L4_hicache_optimize_l4_dsv41_1214`。参考原始 `ebecbc838d` 包和已验证的 `d7ec51731b6e` 适配包，保留此分支的 PD 末批房间清理、Mooncake 统一缓冲区预分配、H2D 线程预热和异常清理。未引入强制选择 DFS 读源的诊断代码。SGLang、Mooncake 和驱动未改动。
+
+- 插件注册跳过隐藏设备的 CPU tokenizer 进程。对启用 INT4 Engram 的目标 HCU 构建，延迟加载当前 TP8 配置用不到的 TP4 mHC 通信依赖。仅在同步注册期间为尚未导入的叶模块提供转发函数，退出时按对象身份清理。回退开关及主机表条件见 [Engram 配置](configuration.md#deepseek-v41-engram)。
+- 处理可选 FlashAttention 导出、量化注册表、多模态导入和只读层边界。Engram 使用宿主的列边界分片和 INT4 packed、scale、shape 加载器。两种 W4A8 DeepEP 方法返回当前配置的通信模式。DSPARK 在 VP head 或显式补齐场景向原有投影传递 `vp_padded_rows`。
+- 从 CLI 同步 CP LayerSplit 开关，使用插件的 CP 预取与等待函数，主模型的容量上限仅做一次 CP 组最小值归约。HIP 对相同频率复用 BF16 RoPE 表，HCU V4.1 CP Prefill 跳过未使用的通用旋转位置表。请求窗口只用有效行分组，补齐行不写入历史。回放重建 SWA 时只持久化 C1、C2 与索引数据，布局标识只拼接一次。
+- 优先使用插件的等待队列与会话。在原生构造器的独立参数副本上关闭重复预取，保留原参数和宿主的调度组初始化。预取按物理对象对齐后的容量准入，取消后等工作线程结束再回收预算。回填成功返回 `True`，按逻辑页报告一次 token 数。
+
+### 本次构建与验证
+
+在 1214 容器的仓库根目录执行 `packaging/build.sh`，使用 Python 3.10.12、SGLang `0.5.22+g9d44cdce86` 和 Mooncake `0.3.14+das.opt1.dtk2604.gd91590`。产物为 `dist/hcu_sglang_plugin-0.3.2.dev77+hcu.2612281040.gc456f3-py3-none-any.whl`，SHA-256 为 `d24dafb151ace81146049ce8a8470ceb17be56b43c69e35a339f1d3014602de2`。文件名中的 `gc456f3` 是打包时 HEAD 的缩写。运行时适配在工作区中，19 个改动文件全部进入产物。校验通过的 943 条 RECORD 覆盖 937 个插件文件，这些文件与本地和容器源码逐项一致。
+
+- 用 `pip install --target` 在临时目录验证本次 wheel，检查实际导入路径与 16 个现有包装入口，以及预分配、加载线程和链接器构造的绑定。真实宿主和插件的 mHC 调用方均持有延迟函数。890 个注册目标中有 3 个宿主缺失项被兼容层跳过，与此前相同，分别是 `compress_hip.fused_norm_rope_inplace_triton`、`compress_hip.fused_softmax_pool_triton`、`uno_utils.sample_uno_tree_target_tokens`。
+- [1214 运行时用例](../tests/runtime/test_dsv41_1214.py) 5 项通过。小型主机表逐分片核对了 8 个 rank 的 INT4 权重、BF16 scale 和 shape。对照了窗口回放、布局、CLI、容量归约与 VP 投影。使用实际链接器和模拟 Store 检查内存、DFS、取消和单次计数。另在 gfx936 单卡用小张量检查全部 CP8 补齐余数、两请求回放、40 份 RoPE 视图共享和现有 4 项请求窗口及 DSPARK 用例。
+- 容器中 `python3 ci/l0_gate.py` 和 `python3 -m unittest discover -s tests -v` 通过。默认套件 532 项，518 项通过、14 项跳过。测试补齐了关闭补充轮询时的末批清理，并按 AITER 版本构造配置、保留 BF16 调用断言。开启 `HCU_PLUGIN_RUN_LAYER_FIX_TESTS=1` 后，补测了宿主已有量化注册与缺失时的延迟构造两条路径。最终 532 项中 530 项通过、2 项跳过，分别需要可选 `dcu_bsa` 包和独占设备。
+
+### 双机 1P1D 与 DFS 回填验证
+
+12 月 26 日的 150 篇和 300 篇测试使用 `d7ec51731b6e` 构建。12 月 28 日在两端安装上述 `d24dafb151ac` 构建，使用两台 gfx936 节点运行 1P1D。Prefill 使用 TP8、CP8 和 `--mem-fraction-static 0.85`，Decode 使用 TP8、DP8 和 `--mem-fraction-static 0.875`。两轮均启用 `MC_STORE_DFS_READ_TRACE=1`，分别使用独立的 DFS 目录，按冷缓存运行 300 篇长文档，查询长度 65,536 Token，输出长度 1，并发上限 8，目标命中比例 0.85。
+
+| 每台 Mooncake Client 容量 | 成功请求 | Query 平均 TTFT | Query P95 TTFT | Query 输入吞吐 | SDK 记录的 DFS 读取量 |
+|---|---:|---:|---:|---:|---:|
+| 200 GiB | 605/605 | 2.976 s | 3.235 s | 175,023 Token/s | 0 GiB |
+| 10 GiB | 605/605 | 3.783 s | 4.467 s | 137,854 Token/s | 61.29 GiB |
+
+两轮各含 5 条预预热、300 条预热和 300 条查询。逐条核对查询结果，每条命中 55,552 个 Token，Token 命中率均为 84.765625%。10 GiB 一轮额外开启 Prefill `--enable-metrics`，8 个 CP rank 各提交 300 个任务，其中 275 个完成 DFS 预取并被取用，25 个无需预取。SDK 报告 2,128 批预取读取成功，952 条回填记录共命中 1,190,254 个预取对象，回填至 HCU 的有效数据为 58.20 GiB，按需补读为 0。
+
+10 GiB 一轮记录到 8 条直接读取 `EFAULT` 告警，回退到缓冲 I/O 后读取成功。内部客户端指标接口 `/internal/mooncake_client_metrics` 返回 HTTP 404，预取统计来自 Prefill `/metrics`、Master 与 SDK 追踪。两组各执行一次，未做关闭预取的同容量对照，无法单独估算预取加速比。未独立验证 TP4 mHC 通信、图捕获期间首次导入、长输出和多模态推理。

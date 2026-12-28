@@ -195,8 +195,11 @@ def around_step_bias(original, head, prev_tokens, *, hidden_states, state):
                   head.markov_w2.weight_scale[start:end], output_dtype=dtype), state
 
 
-def around_draft_lm_logits(original, model, x_post_hc):
+def around_draft_lm_logits(original, model, x_post_hc, *, vp_padded_rows=None):
+    if getattr(model, "draft_lm_head_vp", None) is not None or vp_padded_rows is not None:
+        return original(model, x_post_hc, vp_padded_rows=vp_padded_rows)
     from .channelwise_fp8 import ChannelwiseFp8Method
+
     method = getattr(model.lm_head, "quant_method", None)
     if not model._use_fp32_lm_head or not isinstance(method, ChannelwiseFp8Method):
         return original(model, x_post_hc)

@@ -264,9 +264,15 @@ class _SessionReadOS:
 def around_init(original, linker, server_args, params, **kwargs):
     page_wise = getattr(server_args, "_hcu_mooncake_enable_page_wise_load",
                         getattr(server_args, "mooncake_enable_page_wise_load", False))
-    if getattr(server_args, "mooncake_page_wise_load_threshold", 1) <= 0:
-        server_args = copy(server_args)
-        object.__setattr__(server_args, "mooncake_page_wise_load_threshold", 1)
+    threshold = getattr(server_args, "mooncake_page_wise_load_threshold", 1)
+    prefetch = getattr(server_args, "mooncake_enable_waiting_queue_dfs_prefetch", False)
+    native_args = server_args
+    if threshold <= 0 or prefetch:
+        native_args = copy(server_args)
+        if threshold <= 0:
+            object.__setattr__(native_args, "mooncake_page_wise_load_threshold", 1)
+        if prefetch:
+            object.__setattr__(native_args, "mooncake_enable_waiting_queue_dfs_prefetch", False)
     warmup_device = _resolve_hip_device_id()
     warmup_state = (
         _LoadThreadWarmupState(
@@ -278,7 +284,7 @@ def around_init(original, linker, server_args, params, **kwargs):
         linker._hcu_load_thread_warmup_state = warmup_state
     try:
         result = external_linker_config.with_linker_config(
-            original, linker, server_args, params, **kwargs
+            original, linker, native_args, params, **kwargs
         )
     except BaseException:
         if warmup_state is not None:
@@ -550,13 +556,16 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
                 logger.exception("Mooncake read session cleanup failed")
     if error is not None:
         raise error
+    return True
 
 
 def around_load(original, linker, rid, transfers):
     queued = original(linker, rid, transfers)
     if queued:
         pending = linker.pending_loads[rid]
-        tokens = len({key for transfer in pending for key in transfer.keys}) * linker.page_size
+        tokens = getattr(linker, "pending_load_tokens", {}).pop(rid, None)
+        if tokens is None:
+            tokens = len({key for transfer in pending for key in transfer.keys}) * linker.page_size
         linker._hcu_load_started[id(pending)] = pending, tokens, time.perf_counter()
     return queued
 

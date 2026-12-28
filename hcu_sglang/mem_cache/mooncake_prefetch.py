@@ -23,6 +23,7 @@ class PrefetchResult(NamedTuple):
 class PrefetchJob(NamedTuple):
     future: Future
     cancelled: Event
+    reserved_bytes: int = 0
 
 
 class WaitingQueuePrefetch:
@@ -31,6 +32,8 @@ class WaitingQueuePrefetch:
         self.store = storage.store
         self.metrics = metrics
         self.max_requests = max_requests
+        self.max_bytes = None
+        self.reserved_bytes = 0
         self.max_workers = min(workers, max_requests)
         self.executor = ThreadPoolExecutor(max_workers=self.max_workers)
         self.jobs = {}
@@ -195,18 +198,26 @@ class WaitingQueuePrefetch:
         else:
             job.future.set_result(PrefetchResult((), 0, status))
 
-    def submit(self, rid, keys):
+    def submit(self, rid, keys, estimated_bytes=0):
         with self.jobs_lock:
             if rid in self.jobs or len(self.jobs) >= self.max_requests or not keys:
                 return False
+            if self.max_bytes is not None and (
+                estimated_bytes <= 0 or self.reserved_bytes + estimated_bytes > self.max_bytes
+            ):
+                return False
             submitted = time.monotonic()
-            future = self.executor.submit(self._prefetch, keys) if self.batch_read is None else Future()
-            job = self.jobs[rid] = PrefetchJob(future, Event())
-            if self.batch_read is not None:
-                self.queued.append((job, keys))
+            if self.batch_read is None:
+                future = self.executor.submit(self._prefetch, keys)
+            else:
+                future = Future()
                 if self.batch_workers < self.max_workers:
                     self.executor.submit(self._batch_worker)
                     self.batch_workers += 1
+            job = self.jobs[rid] = PrefetchJob(future, Event(), estimated_bytes)
+            self.reserved_bytes += estimated_bytes
+            if self.batch_read is not None:
+                self.queued.append((job, keys))
         if self.metrics is not None:
             self._metric("event", "submitted")
 
@@ -283,18 +294,22 @@ class WaitingQueuePrefetch:
             was_ready = future.done()
             if not was_ready:
                 job.cancelled.set()
-        if future.cancel():
-            return
 
         def end_session(done):
             try:
+                if done.cancelled():
+                    return
                 keys = done.result().keys
                 if keys and was_ready and not claimed:
                     self._metric("event", "discarded_ready")
                 self.release(keys)
             except Exception:
                 logger.exception("Mooncake prefetched session cleanup failed for %s", rid)
+            finally:
+                with self.jobs_lock:
+                    self.reserved_bytes -= job.reserved_bytes
 
+        future.cancel()
         future.add_done_callback(end_session)
 
     def reset(self):
@@ -328,9 +343,13 @@ def _attention_groups(cp, tp, fallback):
     )) or ((fallback,) if fallback is not None else ())
 
 
+def _option(server_args, name, default):
+    return getattr(server_args, "_hcu_" + name, getattr(server_args, name, default))
+
+
 def prefetch_configured(server_args, pp_size):
     return (
-        getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False)
+        _option(server_args, "mooncake_enable_waiting_queue_dfs_prefetch", False)
         and server_args.enable_unified_cache_external_linker
         and server_args.unified_cache_external_linker_backend == "mooncake"
         and pp_size == 1
@@ -344,7 +363,7 @@ def initialize(linker, server_args, params):
 
     store = linker.storage.store
     configured = prefetch_configured(server_args, params.pp_size)
-    requested = getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False)
+    requested = _option(server_args, "mooncake_enable_waiting_queue_dfs_prefetch", False)
     try:
         capable = (
             configured
@@ -364,9 +383,18 @@ def initialize(linker, server_args, params):
     if enabled:
         linker._hcu_waiting_queue = WaitingQueuePrefetch(
             linker.storage,
-            server_args._hcu_mooncake_waiting_queue_dfs_prefetch_max_requests,
-            server_args._hcu_mooncake_waiting_queue_dfs_prefetch_workers,
+            _option(server_args, "mooncake_waiting_queue_dfs_prefetch_max_requests", 8),
+            _option(server_args, "mooncake_waiting_queue_dfs_prefetch_workers", 2),
             linker._hcu_l4_metrics,
+        )
+        queue = linker._hcu_waiting_queue
+        if callable(getattr(linker, "_get_host_prefetch_object_sizes", None)):
+            queue.max_bytes = getattr(linker, "host_prefetch_max_bytes", None)
+        logger.info(
+            "HCU plugin owns Mooncake DFS prefetch and sessions: workers=%d "
+            "max_requests=%d max_bytes=%s batching=%s native_prefetch=%s",
+            queue.max_workers, queue.max_requests, queue.max_bytes,
+            queue.batch_read is not None, getattr(linker, "host_prefetch_enabled", False),
         )
     else:
         if getattr(linker.storage, "_hcu_dfs_prefetch_requested", requested):
@@ -375,21 +403,29 @@ def initialize(linker, server_args, params):
             logger.warning("Mooncake waiting-queue prefetch disabled by rank capability or topology")
 
 
-def _matching_keys(wrapper, scheduler, req):
+def _prefetch_plan(wrapper, scheduler, req):
     from sglang.srt.mem_cache.unified_cache.components import LinkerTransferPhase
 
     req.init_next_round_input(scheduler.tree_cache, cow_mamba=False)
     hit = wrapper.hit_markers.get(req.rid)
     if hit is None:
-        return ()
+        return (), 0
     transfers = [
         component.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hit.tail_hashes)
         for component in wrapper._components
     ]
     if any(item is None for item in transfers):
-        return ()
+        return (), 0
     linker = wrapper.cache_linker
-    return _storage_keys(linker, linker.pool_group.resolve_transfers(transfers))
+    if linker._hcu_waiting_queue.max_bytes is not None:
+        sizes = linker._get_host_prefetch_object_sizes(transfers)
+        if not sizes:
+            return (), 0
+        budget = linker._estimate_pinned_arena_capacity(
+            list(sizes.values()), linker._mooncake_dfs_alignment()
+        )
+        return tuple(sizes), budget
+    return _storage_keys(linker, linker.pool_group.resolve_transfers(transfers)), 0
 
 
 def around_build_prefill(original, scheduler, prefill_delayer_single_pass, running_batch):
@@ -430,12 +466,12 @@ def around_build_prefill(original, scheduler, prefill_delayer_single_pass, runni
             accepted = False
             if _all_ranks(wrapper.cache, eligible):
                 try:
-                    keys = _matching_keys(wrapper, scheduler, req)
+                    keys, estimated_bytes = _prefetch_plan(wrapper, scheduler, req)
                 except Exception:
                     logger.exception("Mooncake prefetch lookup failed for request %s", rid)
-                    keys = ()
+                    keys, estimated_bytes = (), 0
                 if _all_ranks(wrapper.cache, bool(keys)):
-                    submitted = queue.submit(rid, keys)
+                    submitted = queue.submit(rid, keys, estimated_bytes)
                     accepted = _all_ranks(wrapper.cache, submitted)
                     if not accepted:
                         queue.release_request(rid)

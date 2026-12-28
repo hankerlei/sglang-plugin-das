@@ -8,10 +8,6 @@ from hcu_sglang.layers.fused_rms_quant import dsv41_qnorm_fp8_operand
 import functools
 import sglang.srt.models.deepseek_v4 as upstream
 from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
-from hcu_sglang.mem_cache.cp_cache_layer_split.deepseek_v4_helpers import (
-    is_cp_cache_layer_split_deepseek_v4_pool, maybe_prefetch_cp_kv_extra,
-    maybe_prefetch_cp_kv_swa, maybe_wait_cp_kv_swa_prefetch,
-)
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store, in_replay_tail_graph
 
@@ -19,6 +15,10 @@ from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store
 # Framework class replacements propagate imported aliases after apply_hooks.
 globals().update({name:value for name,value in vars(upstream).items()
                   if not name.startswith('__')})
+from hcu_sglang.mem_cache.cp_cache_layer_split.deepseek_v4_helpers import (
+    is_cp_cache_layer_split_deepseek_v4_pool, maybe_prefetch_cp_kv_extra,
+    maybe_prefetch_cp_kv_swa, maybe_wait_cp_kv_swa_prefetch,
+)
 _is_hcu = is_hcu()
 _use_aiter = _use_aiter and not _is_hcu
 if _is_hcu:
@@ -524,19 +524,21 @@ class MQALayer(MqaAttentionBase):
             compress_ratio=compress_ratio_override,
         )
 
-        active_rope_scaling = None
-        if self.compress_ratio:
-            active_rope_scaling = dict(self.rope_scaling or {})
-            active_rope_scaling["rope_type"] = "deepseek_yarn"
-        self.rotary_emb = get_rope_wrapper(
-            head_size=self.rope_head_dim,
-            rotary_dim=self.rope_head_dim,
-            max_position=config.max_position_embeddings,
-            base=self.rope_base,
-            rope_scaling=active_rope_scaling,
-            is_neox_style=False,
-            device=get_device().device,
-        )
+        self.rotary_emb = None
+        if not (_is_hcu and self.is_dsv41 and self.dsa_enable_prefill_cp):
+            active_rope_scaling = None
+            if self.compress_ratio:
+                active_rope_scaling = dict(self.rope_scaling or {})
+                active_rope_scaling["rope_type"] = "deepseek_yarn"
+            self.rotary_emb = get_rope_wrapper(
+                head_size=self.rope_head_dim,
+                rotary_dim=self.rope_head_dim,
+                max_position=config.max_position_embeddings,
+                base=self.rope_base,
+                rope_scaling=active_rope_scaling,
+                is_neox_style=False,
+                device=get_device().device,
+            )
 
         if _is_npu:
             rope = Dsv4NpuRoPE.for_freqs(
@@ -557,12 +559,14 @@ class MQALayer(MqaAttentionBase):
             )
 
         if _is_hip:
-            cos_cache = (
-                self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
-            sin_cache = (
-                self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
+            from sglang.kernels.ops.attention import deepseek_v4_rope
+
+            get_tables = getattr(deepseek_v4_rope, "get_hip_rope_cos_sin", None)
+            if get_tables is not None:
+                cos_cache, sin_cache = get_tables(self.freqs_cis)
+            else:
+                cos_cache = self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+                sin_cache = self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
             self.register_buffer("cos_cache", cos_cache, persistent=False)
             self.register_buffer("sin_cache", sin_cache, persistent=False)
 

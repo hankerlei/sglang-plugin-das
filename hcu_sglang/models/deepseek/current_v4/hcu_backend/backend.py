@@ -688,6 +688,26 @@ def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     whole_extend = late_layer_whole_extend(forward_batch, dspark=dspark)
     return sum(late_layer_tail_lens(forward_batch.extend_seq_lens_cpu, SWA_WINDOW, whole_extend))
 
+
+def _hcu_live_window(req, pos, live, capacity, num_groups, replay_start,
+                     encoder_replay, row_floor, *, pad_workspace):
+    from sglang.srt.mem_cache.dsv41_request_window import window_layout
+    if not 0 < live <= pos.numel() or live > req.numel():
+        raise ValueError("invalid live row count for the HCU request window")
+    real_req, real_pos = req[:live], pos[:live]
+    floor = replay_start[:live] if replay_start is not None else None
+    if encoder_replay:
+        starts = torch.ones_like(real_pos, dtype=torch.bool)
+        starts[1:] = real_req[1:] != real_req[:-1]
+        offset = torch.arange(live, device=pos.device)
+        first = torch.cummax(torch.where(starts, offset, 0), dim=0).values
+        floor = real_pos - (offset - first)
+    elif floor is None and row_floor is not None:
+        floor = _pad_rows(row_floor, num_rows=pos.numel())[:live]
+    return window_layout(real_req, real_pos, capacity=capacity, floor=floor,
+                         num_groups=num_groups, padded_rows=pos.numel() if pad_workspace else None)
+
+
 def _pad_rows(t: torch.Tensor, *, num_rows: int) -> torch.Tensor:
     assert t.shape[0] <= num_rows, (t.shape[0], num_rows)
     if t.shape[0] == num_rows:
@@ -1006,7 +1026,21 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         num_write_tokens = out_cache_loc.shape[0] if use_prefill_cuda_graph else num_tokens
         (seq_lens_casual, req_pool_indices_repeated) = self.expand_prefill_casually(num_tokens=num_tokens, seq_lens=seq_lens_cpu, extend_seq_lens=extend_seq_lens_cpu, req_pool_indices=req_pool_indices, padded_num_tokens=padded_num_tokens, seq_lens_tensor=seq_lens, extend_seq_lens_tensor=extend_seq_lens, extend_start_loc=extend_start_loc)
         graph_window = use_prefill_cuda_graph and self.token_to_kv_pool.request_window is not None
-        core_attn_metadata = self.make_core_attn_metadata(req_to_token=self.req_to_token, req_pool_indices_repeated=req_pool_indices_repeated, seq_lens_casual=seq_lens_casual, max_seq_len=max_seq_len, out_loc=out_cache_loc, need_compress=need_compress, is_prefill=True, dspark_block_size=dspark_block_size, dspark_swa_buffers=dspark_swa_buffers, num_tokens=num_write_tokens if cp_active else None, swa_replay_start=swa_replay_start, num_groups=min(self.req_to_token.shape[0], padded_num_tokens) if graph_window else len(extend_seq_lens_cpu), request_window_live_rows=num_tokens if graph_window else None)
+        core_attn_metadata = self.make_core_attn_metadata(
+            req_to_token=self.req_to_token,
+            req_pool_indices_repeated=req_pool_indices_repeated,
+            seq_lens_casual=seq_lens_casual,
+            max_seq_len=max_seq_len,
+            out_loc=out_cache_loc,
+            need_compress=need_compress,
+            is_prefill=True,
+            dspark_block_size=dspark_block_size,
+            dspark_swa_buffers=dspark_swa_buffers,
+            num_tokens=num_write_tokens if cp_active else None,
+            swa_replay_start=swa_replay_start,
+            num_groups=min(self.req_to_token.shape[0], padded_num_tokens) if graph_window else len(extend_seq_lens_cpu),
+            request_window_live_rows=num_tokens if graph_window or not cp_active else None,
+        )
         if cp_active:
             core_attn_metadata.apply_cp_reindex(num_tokens=num_write_tokens, local_index=cp_metadata.local_index)
             core_attn_metadata.init_flashmla_related(is_prefill=True)
@@ -3600,30 +3634,22 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         request_layout = None
         swa_out_cache_loc = None
         if self.token_to_kv_pool.request_window is not None:
-            from sglang.srt.mem_cache.dsv41_request_window import window_layout
-            if self.encoder_replay:
-                starts = torch.ones_like(raw_positions, dtype=torch.bool)
-                starts[1:] = req_pool_indices_repeated[1:] != req_pool_indices_repeated[:-1]
-                offset = torch.arange(raw_positions.numel(), device=raw_positions.device)
-                group_first = torch.cummax(torch.where(starts, offset, 0), dim=0).values
-                swa_replay_start = raw_positions - (offset - group_first)
-            elif swa_replay_start is None and self.encoder_row_floor is not None:
-                swa_replay_start = _pad_rows(self.encoder_row_floor, num_rows=raw_positions.shape[0])
             # CP query metadata includes execution padding. Only live global
             # rows advance persistent ring tags; graph capture owns its padding.
             live = request_window_live_rows if request_window_live_rows is not None else num_tokens
-            request_layout = window_layout(
-                req_pool_indices_repeated[:live], raw_positions[:live],
-                capacity=self.token_to_kv_pool.request_window.capacity,
-                floor=None if swa_replay_start is None else swa_replay_start[:live],
-                num_groups=num_groups,
-                padded_rows=raw_positions.numel() if request_window_live_rows is not None else None,
+            if live is None:
+                live = raw_positions.numel()
+            request_layout = _hcu_live_window(
+                req_pool_indices_repeated, raw_positions, live,
+                self.token_to_kv_pool.request_window.capacity, num_groups,
+                swa_replay_start, self.encoder_replay, self.encoder_row_floor,
+                pad_workspace=request_window_live_rows is not None,
             )
             swa_page_indices = _pad_last_dim(request_layout.indices)
             swa_topk_lengths = request_layout.lengths
             if raw_positions.shape[0] != swa_topk_lengths.shape[0]:
                 swa_page_indices = _pad_tensor_to_size(swa_page_indices, raw_positions.shape[0], value=-1)
-                swa_topk_lengths = _pad_tensor_to_size(swa_topk_lengths, raw_positions.shape[0], value=1)
+                swa_topk_lengths = _pad_tensor_to_size(swa_topk_lengths, raw_positions.shape[0], value=0)
             swa_out_cache_loc = request_layout.write_loc
             if out_loc.shape[0] != swa_out_cache_loc.shape[0]:
                 swa_out_cache_loc = _pad_tensor_to_size(swa_out_cache_loc, out_loc.shape[0], value=request_layout.size)

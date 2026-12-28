@@ -93,10 +93,14 @@ def init_disaggregation(self):
                 timeout_s,
             )
 
-    wrapper = getattr(self.tree_cache, "linker", None)
-    self.enable_waiting_queue_dfs_prefetch = bool(
-        getattr(wrapper, "_waiting_queue_prefetch_enabled", False)
-    )
+    init_prefetch = getattr(self, "_init_waiting_queue_prefetch_runtime", None)
+    if init_prefetch is not None:
+        init_prefetch()
+    else:
+        wrapper = getattr(self.tree_cache, "linker", None)
+        self.enable_waiting_queue_dfs_prefetch = bool(
+            getattr(wrapper, "_waiting_queue_prefetch_enabled", False)
+        )
 
     # The external-KV abort bookkeeping is initialised by the Hygon
     # internal fork's Scheduler.__init__; official v0.5.22 has no such state.

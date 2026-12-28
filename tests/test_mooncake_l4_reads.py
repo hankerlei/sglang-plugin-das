@@ -139,6 +139,32 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual(original.call_args.args[1].mooncake_page_wise_load_threshold, 1)
         self.assertEqual(args.mooncake_page_wise_load_threshold, 0)
 
+    def test_plugin_owns_sessions_without_mutating_the_public_prefetch_flag(self):
+        args = SimpleNamespace(mooncake_enable_waiting_queue_dfs_prefetch=True)
+        self.linker.pool_group = SimpleNamespace(storage_layout_tag="dsv41_split")
+        self.storage.mla_suffix = self.storage.mha_suffix = "dsv41_split_cp8_tp0"
+        constructor = Mock()
+        with patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize") as initialize:
+            around_init(constructor, self.linker, args, SimpleNamespace())
+        self.assertFalse(constructor.call_args.args[1].mooncake_enable_waiting_queue_dfs_prefetch)
+        self.assertIs(initialize.call_args.args[1], args)
+        self.assertTrue(args.mooncake_enable_waiting_queue_dfs_prefetch)
+        self.assertEqual(self.storage.mla_suffix, "dsv41_split_cp8_tp0")
+        self.assertEqual(self.storage.mha_suffix, self.storage.mla_suffix)
+
+    def test_load_returns_success_and_accounts_native_logical_tokens_once(self):
+        linker = self.linker
+        linker._hcu_mooncake_read_options = (False, False)
+        linker._hcu_load_started = {}
+        linker.pending_loads = {"req": self.transfers[0]}
+        linker.pending_load_tokens = {"req": 256, "other": 512}
+        linker.page_size = 16
+        self.store.record_prefetched_tokens = Mock()
+        around_load(Mock(return_value=True), linker, "req", self.transfers[0])
+        self.assertIs(around_load_layer_wise(None, linker, 0, [("req", self.transfers[0])]), True)
+        self.store.record_prefetched_tokens.assert_called_once_with(256)
+        self.assertEqual(linker.pending_load_tokens, {"other": 512})
+
     def test_partial_start_is_ended_and_publishes_no_layer(self):
         self.linker._hcu_mooncake_read_options = (False, False)
         self.transfers[0][0].keys.append("missing")
@@ -367,19 +393,25 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             return [0]
 
         self.store.batch_get_session_prefetch = prefetch
-        self.assertTrue(queue.submit("r", ["p"]))
-        try:
-            self.assertTrue(begun.wait(2))
-            queue.release_request("r")
-            self.assertEqual(self.store.events, [("start", ("p",))])
-        finally:
-            proceed.set()
-        queue.close()
+        queue.max_bytes = 8192
+        with patch("hcu_sglang.mem_cache.mooncake_prefetch.time") as clock:
+            clock.monotonic.return_value = 10.0
+            self.assertFalse(queue.submit("too_big", ["p"], estimated_bytes=8193))
+            self.assertTrue(queue.submit("r", ["p"], estimated_bytes=8192))
+            try:
+                self.assertTrue(begun.wait(2))
+                queue.release_request("r")
+                self.assertEqual(self.store.events, [("start", ("p",))])
+                self.assertEqual(queue.reserved_bytes, 8192)
+                self.assertFalse(queue.submit("other", ["q"], estimated_bytes=1))
+            finally:
+                clock.monotonic.return_value = 11.0
+                proceed.set()
+            queue.close()
+        self.assertEqual(queue.reserved_bytes, 0)
         self.assertEqual(self.store.events, [("start", ("p",)), ("end", ("p",))])
         metrics.event.assert_called_once_with("submitted")
-        status, duration = metrics.result.call_args.args
-        self.assertEqual(status, "cancelled")
-        self.assertGreater(duration, 0)
+        metrics.result.assert_called_once_with("cancelled", 1.0)
 
     def test_metric_exception_does_not_change_prefetch_or_session_cleanup(self):
         metrics = Mock()

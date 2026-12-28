@@ -47,6 +47,29 @@ class PrefetchBatchTest(unittest.TestCase):
                 store.batch_get_session_prefetch.assert_called_once_with(["a"])
                 self.assertEqual(queue.lease_sources, {})
 
+    def test_queued_cancel_and_submit_failure_release_byte_budget(self):
+        queue, store = self.make_queue()
+        queue.max_bytes = 4096
+        with patch.object(queue.executor, "submit", side_effect=RuntimeError("closed")):
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                queue.submit("failed", ["x"], estimated_bytes=4096)
+        self.assertEqual(queue.reserved_bytes, 0)
+        self.assertFalse(queue.jobs)
+        self.assertFalse(queue.queued)
+        with patch.object(queue.executor, "submit"):
+            self.assertTrue(queue.submit("a", ["a"], estimated_bytes=4096))
+            self.assertFalse(queue.submit("b", ["b"], estimated_bytes=1))
+            queue.release_request("a")
+            queue.release_request("a")
+            self.assertEqual(queue.reserved_bytes, 0)
+            self.assertTrue(queue.submit("b", ["b"], estimated_bytes=4096))
+            queue._batch_worker()
+        store.batch_get_session_prefetch_batch.assert_called_once_with([["b"]])
+        self.assertEqual(queue.reserved_bytes, 4096)
+        queue.reset()
+        self.assertEqual(queue.reserved_bytes, 0)
+        self.assertFalse(queue.refs)
+
     def test_cancelled_prepared_request_is_omitted_from_native_batch(self):
         queue, store = self.make_queue()
         acquire = queue.acquire

@@ -301,11 +301,18 @@ def before_add_cli_args(*args, **kwargs):
     ensure_choices(server_args)
 
 
+def _configure_cp_from_cli(args):
+    selected = getattr(args, "hcu_plugin_cp_cache_layer_split", None)
+    if selected is None:
+        selected = getattr(args, "enable_cp_cache_layer_split", None)
+    configure_cp_cache_layer_split(selected)
+
+
 def before_from_cli_args(cls, args):
     configure_custom_all_reduce_backend(getattr(args, "custom_all_reduce_backend", None))
     configure_minimax_opt(getattr(args, "minimax_opt", None))
     configure_hy3_sp(getattr(args, "hy3_sp", None))
-    configure_cp_cache_layer_split(getattr(args, "hcu_plugin_cp_cache_layer_split", None))
+    _configure_cp_from_cli(args)
 
 
 def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
@@ -341,7 +348,7 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
     configure_custom_all_reduce_backend(getattr(args, "custom_all_reduce_backend", None))
     configure_minimax_opt(getattr(args, "minimax_opt", None))
     configure_hy3_sp(getattr(args, "hy3_sp", None))
-    configure_cp_cache_layer_split(getattr(args, "hcu_plugin_cp_cache_layer_split", None))
+    _configure_cp_from_cli(args)
     if not is_record(result):
         result.minimax_opt = minimax_opt_enabled()
         result.hy3_sp = hy3_sp_enabled()

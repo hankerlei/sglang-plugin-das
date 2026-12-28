@@ -1,12 +1,16 @@
 """SGLang HCU general plugin - model and layer adaptations."""
 
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
 
 def register() -> None:
     """Entry point for sglang.srt.plugins (called by load_plugins)."""
+    if os.environ.get("SGLANG_CPU_TOKENIZER_WORKER") == "1":
+        return
+
     from hcu_sglang import hook_guard
 
     hook_guard.install()
@@ -178,9 +182,10 @@ def register() -> None:
     mori_das.register_hooks()
     alignment.register_hooks()
     from hcu_sglang.utils.detection import is_hcu
+    from sglang.srt.environ import envs
+
     if is_hcu():
         from hcu_sglang.layers.moe import deepep_current, deepep_fp8
-        from sglang.srt.environ import envs
 
         deepep_current.register_hooks()
         deepep_fp8.register_hooks()
@@ -239,7 +244,16 @@ def register() -> None:
     from hcu_sglang.multimodal_gen import register_legacy
 
     register_legacy()
-    register_deepseek()
+    if is_hcu() and hasattr(envs, "SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4"):
+        from hcu_sglang.compat.defer_mhc import register_deepseek_hooks
+
+        register_deepseek_hooks(
+            register_deepseek,
+            envs.SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4.get(),
+            envs.SGLANG_HCU_DSV41_DEFER_MHC_IMPORT.get(),
+        )
+    else:
+        register_deepseek()
     from hcu_sglang.layers import glm53_decode
     glm53_decode.register_hooks()
     model_utils.register_hooks()

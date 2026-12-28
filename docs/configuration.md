@@ -357,6 +357,10 @@ For HCU LP expert dispatch, `SGLANG_LPLB_HIP_SOLVER=device` selects the on-devic
 
 #### DeepSeek V4.1 Engram
 
+1214 的 Channel INT4 权重使用 SGLang `0.5.22+g9d44cdce86` 提供的加载器。P 和 D 启动前都设置 `SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4=1`、`SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` 和 `SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank`，使用 `--weight-cache-mode off`。适用的权重维度为 256，每 32 个元素共享一个 BF16 scale。插件保留原有的 FP8 主机表和共享 IPC 路径。
+
+插件开关 `SGLANG_HCU_DSV41_DEFER_MHC_IMPORT` 默认为 `1`。在上述 SGLang 版本的 HCU INT4 启动流程中，插件同步注册 DeepSeek 时延迟导入尚未加载的 TP4 mHC 通信模块，避免父进程和调度器绑卡前在 HCU0 创建多余队列。调用该通信函数时再加载原模块。设置 `0` 并重启相关进程可恢复原导入时机。已经加载的模块和其他版本沿用原行为。
+
 | Environment variable | Default | Scope |
 |---|---|---|
 | `SGLANG_HCU_OPT_ENGRAM_HASH_IDS` | `1` | Enable LightOp hashing for the supported EXTEND and fixed-block TARGET_VERIFY layouts. Set to `0` to call the active official provider. |

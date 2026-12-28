@@ -140,13 +140,25 @@ class LayerMoeFixTests(unittest.TestCase):
     def test_compressed_marlin_registry_constructs_source_config_lazily(self):
         from hcu_sglang.layers.quantization import registry as R
         from hcu_sglang.layers.quantization.compressed_marlin import SlimQuantCompressedTensorsMarlinConfig
-        from sglang.srt.layers.quantization import get_quantization_config
-        R.install_quantization_method()
-        config_type = get_quantization_config("slimquant_marlin")
-        config = config_type(target_scheme_map={}, ignore=[], quant_format="int-quantized", sparsity_scheme_map={}, sparsity_ignore_list=[])
-        self.assertIsInstance(config, SlimQuantCompressedTensorsMarlinConfig)
-        self.assertEqual(config.get_name(), "slimquant_marlin")
-        self.assertEqual(config_type.override_quantization_method({"quant_method": "compressed-tensors"}, "slimquant_marlin"), "slimquant_marlin")
+        from sglang.srt.layers import quantization
+
+        name = "slimquant_marlin"
+        base = quantization.BASE_QUANTIZATION_METHODS
+        active = quantization.QUANTIZATION_METHODS
+        with patch.dict(base), patch.dict(active):
+            existing = active.get(name)
+            if existing is not None:
+                R.install_quantization_method()
+                self.assertIs(quantization.get_quantization_config(name), existing)
+            base.pop(name, None)
+            active.pop(name, None)
+            R.install_quantization_method()
+            config_type = quantization.get_quantization_config(name)
+            self.assertIs(config_type, R.LazySlimQuantCompressedTensorsMarlinConfig)
+            config = config_type(target_scheme_map={}, ignore=[], quant_format="int-quantized", sparsity_scheme_map={}, sparsity_ignore_list=[])
+            self.assertIsInstance(config, SlimQuantCompressedTensorsMarlinConfig)
+            self.assertEqual(config.get_name(), name)
+            self.assertEqual(config_type.override_quantization_method({"quant_method": "compressed-tensors"}, name), name)
 
     @unittest.skipUnless(os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1", "requires owned GPU lane")
     def test_int8_custom_op_matches_provider_and_replays_changed_input(self):

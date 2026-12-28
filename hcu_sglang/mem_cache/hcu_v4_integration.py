@@ -129,13 +129,21 @@ def around_build_dsv4_kv_pool(original, configurator, **kwargs):
 
 
 def around_apply_token_constraints(original, configurator, token_capacity):
-    result = original(configurator, token_capacity)
-    if cp_cache_layer_split_enabled() and not configurator.is_draft_worker:
-        tensor = torch.tensor(result, dtype=torch.int64)
-        torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MIN,
-            group=get_parallel().attn_cp_group.cpu_group)
-        return tensor.item()
-    return result
+    if not cp_cache_layer_split_enabled() or configurator.is_draft_worker:
+        return original(configurator, token_capacity)
+    parallel = get_parallel()
+    if getattr(parallel, "enable_cp_cache_layer_split", False):
+        if parallel.pp_size != 1:
+            raise ValueError("HCU CP cache layer split requires pp_size=1")
+        limit = get_schedule().max_total_tokens
+        result = token_capacity if limit is None else min(token_capacity, limit)
+    else:
+        result = original(configurator, token_capacity)
+    tensor = torch.tensor(result, dtype=torch.int64)
+    torch.distributed.all_reduce(
+        tensor, op=torch.distributed.ReduceOp.MIN, group=parallel.attn_cp_group.cpu_group
+    )
+    return tensor.item()
 
 
 def register_hooks():

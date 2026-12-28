@@ -176,8 +176,10 @@ def apply_storage_layout(linker):
     tag = getattr(getattr(linker, "pool_group", None), "storage_layout_tag", None)
     if tag:
         storage = linker.storage
-        storage.mla_suffix += "_" + tag
-        storage.mha_suffix += "_" + tag
+        for name in ("mla_suffix", "mha_suffix"):
+            suffix = getattr(storage, name)
+            if f"_{tag}_" not in f"_{suffix}_":
+                setattr(storage, name, f"{suffix}_{tag}")
 
 
 def register_hooks():

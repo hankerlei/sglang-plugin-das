@@ -117,9 +117,10 @@ def install_quantization_method() -> bool:
         quantization.QUANTIZATION_METHODS.setdefault(name, config)
 
     model_config = sys.modules.get("sglang.srt.configs.model_config")
-    if model_config is not None:
+    legacy = getattr(model_config, "QUANTIZATION_METHODS", None)
+    if legacy is not None and legacy is not quantization.QUANTIZATION_METHODS:
         for name, config in methods.items():
-            model_config.QUANTIZATION_METHODS.setdefault(name, config)
+            legacy.setdefault(name, config)
     return True
 
 
