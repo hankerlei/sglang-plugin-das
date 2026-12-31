@@ -29,6 +29,7 @@
 - 已启用等待队列预取时，可设置 `SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1`，让支持批接口的 Store 合并已排队的请求。默认以及旧包缺少批接口时继续逐请求预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。
 - 分布式 DFS 的共享路径交给原生 Mooncake，插件启动时跳过本地建目录。注意力与 PP ranks 协商健康策略，DFS 读要求读写均可用。业务读写超时会立即收紧本地状态，原生策略确认由串行后台 worker 更新。
+- POSIX DFS 部署通过 `MOONCAKE_DFS_FS_ADAPTER=posix` 和显式的 `MOONCAKE_DFS_ROOT_DIR`（兼容 `MOONCAKE_DISTRIBUTED_ROOT_DIR`）启用节点级挂载检查。支持 `check_dfs_mount` 的 Mooncake 包负责检查，调度进程通过本地服务订阅状态。挂载丢失时暂停 DFS I/O 探测并请求禁止读写，恢复挂载后需通过新的原生 I/O 探测。Ray、旧版 Mooncake 包和仅使用原生默认根目录的部署沿用 I/O 探测。可通过 `--disable-mooncake-dfs-mount-check` 关闭挂载检查。
 - `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标从配套 Master 采集。
 - Router 按 [迁移记录里的构建步骤](hcu-sglang-development.md#das-45-的独立-router-源码补丁) 在官方源码应用补丁并独立构建。可分开回退 Engine wheel、Router wheel 和兼容的 Mooncake 部署组合。
 

@@ -120,6 +120,8 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
                             "probe_timeout_s": 25,
                         },
                         defer_policy_application=False,
+                        mount_root=None,
+                        mount_endpoint=None,
                     )
                     warmup.assert_called_once_with(store)
 
