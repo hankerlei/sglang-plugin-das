@@ -520,6 +520,8 @@
     "sglang.srt.managers.scheduler.Scheduler.init_chunked_prefill",
     "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",
     "sglang.srt.managers.scheduler.Scheduler.init_kv_event_lora_names",
+    "sglang.srt.entrypoints.engine.Engine._launch_subprocesses",
+    "sglang.srt.entrypoints.engine.Engine.shutdown",
     "sglang.srt.managers.scheduler.Scheduler.init_model_worker",
     "sglang.srt.managers.scheduler.Scheduler.run_batch",
     "sglang.srt.managers.scheduler_components.batch_result_processor.SchedulerBatchResultProcessor._normalize_decode_outputs",

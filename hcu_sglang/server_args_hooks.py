@@ -232,6 +232,12 @@ def after_add_cli_args(result: Any, parser: Any) -> Any:
         flag = "--" + arg_name.replace("_", "-")
         if flag not in existing:
             parser.add_argument(flag, type=int, default=None)
+    if "--disable-mooncake-dfs-mount-check" not in existing:
+        parser.add_argument(
+            "--disable-mooncake-dfs-mount-check",
+            action="store_true",
+            help="Disable POSIX Mooncake DFS mount inspection outside Ray.",
+        )
     if "--mooncake-enable-page-wise-load" not in existing:
         parser.add_argument("--mooncake-enable-page-wise-load", action="store_true")
     if "--unified-cache-external-linker-config" not in existing:
@@ -313,6 +319,9 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
     from hcu_sglang.mem_cache.mooncake_dfs_health import _HEALTH_CONFIG_SOURCES
 
     configure_from_cli(result, args)
+    result._hcu_disable_mooncake_dfs_mount_check = getattr(
+        args, "disable_mooncake_dfs_mount_check", False
+    )
     linker_config = getattr(args, "unified_cache_external_linker_config", None)
     if linker_config is not None and not hasattr(result, "unified_cache_external_linker_config"):
         result.unified_cache_external_linker_config = linker_config

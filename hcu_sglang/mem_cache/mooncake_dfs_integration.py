@@ -8,6 +8,16 @@ from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_health import (
     DFS_HEALTH_CONFIG_KEY,
     MooncakeDfsHealthManager,
+    resolve_dfs_health_config,
+)
+from hcu_sglang.mem_cache.mooncake_dfs_mount_health import (
+    inherited_mount_endpoint,
+    mount_check_disabled,
+    mount_check_enabled,
+    mount_service_environment,
+    resolve_mount_root,
+    standalone_mount_endpoint,
+    start_mount_service,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,8 +123,6 @@ def around_warmup(original, store):
     import torch
     from sglang.srt.runtime_context import get_server_args
 
-    from hcu_sglang.mem_cache.mooncake_dfs_health import resolve_dfs_health_config
-
     config = getattr(store, "_hcu_storage_config", None)
     extra = getattr(config, "extra_config", None) or {}
     try:
@@ -124,20 +132,51 @@ def around_warmup(original, store):
     distributed = torch.distributed.is_initialized() and any(
         getattr(config, field, 1) > 1 for field in ("tp_size", "attn_cp_size", "pp_size")
     )
+    health_config = resolve_dfs_health_config(extra.get(DFS_HEALTH_CONFIG_KEY), args)
+    mount_root = resolve_mount_root() if mount_check_enabled(mount_check_disabled(args)) else None
+    mount_endpoint = None
+    if mount_root is not None:
+        mount_endpoint = inherited_mount_endpoint() or standalone_mount_endpoint()
     manager = MooncakeDfsHealthManager(
         store.store,
-        resolve_dfs_health_config(extra.get(DFS_HEALTH_CONFIG_KEY), args),
+        health_config,
         defer_policy_application=distributed,
+        mount_root=mount_root,
+        mount_endpoint=mount_endpoint,
     )
     store._hcu_dfs_health = manager
     try:
         result = _warmup(original, store, manager)
+        manager.start()
     except BaseException:
         manager.close()
         store._hcu_dfs_health = None
         raise
-    manager.start()
     return result
+
+
+def around_engine_launch(original, cls, server_args, *args, **kwargs):
+    service = start_mount_service(server_args)
+    try:
+        with mount_service_environment(service):
+            result = original(cls, server_args, *args, **kwargs)
+        if service is not None:
+            result[3]._hcu_dfs_mount_service = service
+        return result
+    except BaseException:
+        if service is not None:
+            service.close()
+        raise
+
+
+def around_engine_shutdown(original, engine, *args, **kwargs):
+    init_result = getattr(engine, "_scheduler_init_result", None)
+    service = getattr(init_result, "_hcu_dfs_mount_service", None)
+    try:
+        return original(engine, *args, **kwargs)
+    finally:
+        if service is not None:
+            service.close()
 
 
 def around_close(original, store):
@@ -605,6 +644,16 @@ def register_hooks():
     store = store_module + ".MooncakeStore"
     store_init = _make_hook(store_module, "MooncakeStore", MooncakeStore, "__init__", ())
     for target, fn, kind in (
+        (
+            "sglang.srt.entrypoints.engine.Engine._launch_subprocesses",
+            around_engine_launch,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.entrypoints.engine.Engine.shutdown",
+            around_engine_shutdown,
+            HookType.AROUND,
+        ),
         (
             "sglang.srt.managers.scheduler.Scheduler.init_model_worker",
             before_init_model_worker,
